@@ -1,7 +1,12 @@
+
 import { useEffect, useRef, useState } from "react";
 import "./App.css";
 
-const STORAGE_KEY = "campusfind-react-items";
+// Automatically uses the laptop's IP address during local network testing.
+// For deployment, configure VITE_API_URL with your hosted backend URL.
+const API_BASE =
+  import.meta.env.VITE_API_URL ||
+  `http://${window.location.hostname}:5000`;
 
 const categories = [
   "Electronics",
@@ -13,42 +18,6 @@ const categories = [
 ];
 
 const today = new Date().toISOString().split("T")[0];
-
-const sampleItems = [
-  {
-    id: 1,
-    name: "Blue Water Bottle",
-    category: "Accessories",
-    location: "College Library",
-    date: today,
-    reporter: "Rahul",
-    contact: "rahul@example.com",
-    description: "Blue bottle with a black cap.",
-    status: "found",
-    image: "",
-  },
-  {
-    id: 2,
-    name: "Wireless Earphones",
-    category: "Electronics",
-    location: "Canteen",
-    date: today,
-    reporter: "Priya",
-    contact: "priya@example.com",
-    description: "White wireless earphones in a charging case.",
-    status: "lost",
-    image: "",
-  },
-];
-
-function getSavedItems() {
-  try {
-    const saved = localStorage.getItem(STORAGE_KEY);
-    return saved === null ? sampleItems : JSON.parse(saved);
-  } catch {
-    return sampleItems;
-  }
-}
 
 const emptyForm = {
   status: "lost",
@@ -63,26 +32,96 @@ const emptyForm = {
 };
 
 function App() {
-  const [items, setItems] = useState(getSavedItems);
+  const [items, setItems] = useState([]);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [showForm, setShowForm] = useState(false);
   const [message, setMessage] = useState("");
   const [form, setForm] = useState(emptyForm);
+  const [imageFile, setImageFile] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+  const [fileInputKey, setFileInputKey] = useState(0);
 
   const formSectionRef = useRef(null);
 
-  useEffect(() => {
+  // Load reports from MongoDB
+  async function loadReports(showError = false) {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
-    } catch {
-      setMessage(
-        "Could not save reports. The image may be too large; try a smaller image."
-      );
-    }
-  }, [items]);
+      const response = await fetch(`${API_BASE}/api/reports`);
 
+      if (!response.ok) {
+        throw new Error("Could not load reports from the server.");
+      }
+
+      const data = await response.json();
+
+      setItems(
+        data.map((item) => ({
+          ...item,
+          id: item._id,
+        }))
+      );
+
+      return true;
+    } catch (error) {
+      console.error("Loading reports failed:", error);
+
+      if (showError) {
+        setMessage(
+          "Unable to connect to the backend. Please check that the server is running."
+        );
+      }
+
+      return false;
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  // Initial load and automatic refresh every 5 seconds
+  useEffect(() => {
+    let active = true;
+
+    async function refreshReports() {
+      try {
+        const response = await fetch(`${API_BASE}/api/reports`);
+
+        if (!response.ok) {
+          throw new Error("Could not load reports.");
+        }
+
+        const data = await response.json();
+
+        if (active) {
+          setItems(
+            data.map((item) => ({
+              ...item,
+              id: item._id,
+            }))
+          );
+        }
+      } catch (error) {
+        console.error("Report refresh failed:", error);
+      } finally {
+        if (active) {
+          setLoading(false);
+        }
+      }
+    }
+
+    refreshReports();
+
+    const interval = setInterval(refreshReports, 5000);
+
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, []);
+
+  // Scroll to report form
   useEffect(() => {
     if (showForm && formSectionRef.current) {
       formSectionRef.current.scrollIntoView({
@@ -106,22 +145,25 @@ function App() {
     }));
   }
 
+  // Image upload and preview
   function handleImageChange(event) {
     const file = event.target.files?.[0];
+
     if (!file) return;
 
     if (!file.type.startsWith("image/")) {
-      setMessage("Please choose an image file.");
-      event.target.value = "";
+      setMessage("Please choose a valid image file.");
+      setFileInputKey((previous) => previous + 1);
       return;
     }
 
-    // Keep localStorage usage manageable.
-    if (file.size > 2 * 1024 * 1024) {
-      setMessage("Please choose an image smaller than 2 MB.");
-      event.target.value = "";
+    if (file.size > 5 * 1024 * 1024) {
+      setMessage("Please choose an image smaller than 5 MB.");
+      setFileInputKey((previous) => previous + 1);
       return;
     }
+
+    setImageFile(file);
 
     const reader = new FileReader();
 
@@ -130,68 +172,169 @@ function App() {
         ...previous,
         image: reader.result,
       }));
+
       setMessage("");
     };
 
     reader.onerror = () => {
-      setMessage("Could not read that image. Please try another one.");
+      setMessage("Could not read the selected image.");
     };
 
     reader.readAsDataURL(file);
   }
 
   function removeImage() {
+    setImageFile(null);
+
     setForm((previous) => ({
       ...previous,
       image: "",
     }));
+
+    setFileInputKey((previous) => previous + 1);
   }
 
-  function submitReport(event) {
+  // Submit a new report to MongoDB
+  async function submitReport(event) {
     event.preventDefault();
 
-    const newItem = {
-      ...form,
-      id: Date.now(),
-    };
+    if (submitting) return;
 
-    setItems((previous) => [newItem, ...previous]);
-    setForm({ ...emptyForm, date: today });
-    setShowForm(false);
-    setMessage("Your report was submitted successfully!");
+    setSubmitting(true);
+    setMessage("Submitting your report...");
 
-    window.scrollTo({
-      top: 0,
-      behavior: "smooth",
-    });
+    try {
+      const formData = new FormData();
+
+      Object.entries(form).forEach(([key, value]) => {
+        if (key !== "image") {
+          formData.append(key, value);
+        }
+      });
+
+      if (imageFile) {
+        formData.append("imageFile", imageFile);
+      }
+
+      const response = await fetch(`${API_BASE}/api/reports`, {
+        method: "POST",
+        body: formData,
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.message || "Could not submit your report.");
+      }
+
+      setItems((previous) => [
+        {
+          ...data,
+          id: data._id,
+        },
+        ...previous,
+      ]);
+
+      setForm({
+        ...emptyForm,
+        date: today,
+      });
+
+      setImageFile(null);
+      setFileInputKey((previous) => previous + 1);
+      setShowForm(false);
+      setMessage("Your report was submitted successfully!");
+
+      window.scrollTo({
+        top: 0,
+        behavior: "smooth",
+      });
+    } catch (error) {
+      console.error("Report submission failed:", error);
+      setMessage(error.message || "Something went wrong. Please try again.");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  // Update report status in MongoDB
+  async function updateItemStatus(id, status) {
+    try {
+      const response = await fetch(`${API_BASE}/api/reports/${id}`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ status }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.message || "Could not update report.");
+      }
+
+      setItems((previous) =>
+        previous.map((item) =>
+          item.id === id
+            ? {
+                ...data,
+                id: data._id,
+              }
+            : item
+        )
+      );
+
+      setMessage("Report status updated successfully!");
+    } catch (error) {
+      console.error("Status update failed:", error);
+      setMessage(error.message || "Could not update report.");
+    }
   }
 
   function markFound(id) {
-    setItems((previous) =>
-      previous.map((item) =>
-        item.id === id ? { ...item, status: "found" } : item
-      )
-    );
+    updateItemStatus(id, "found");
   }
 
   function markReturned(id) {
-    setItems((previous) =>
-      previous.map((item) =>
-        item.id === id ? { ...item, status: "returned" } : item
-      )
-    );
+    updateItemStatus(id, "returned");
   }
 
-  function deleteItem(id) {
-    if (window.confirm("Are you sure you want to delete this report?")) {
-      setItems((previous) => previous.filter((item) => item.id !== id));
+  // Delete report from MongoDB
+  async function deleteItem(id) {
+    if (!window.confirm("Are you sure you want to delete this report?")) {
+      return;
+    }
+
+    try {
+      const response = await fetch(`${API_BASE}/api/reports/${id}`, {
+        method: "DELETE",
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.message || "Could not delete report.");
+      }
+
+      setItems((previous) =>
+        previous.filter((item) => item.id !== id)
+      );
+
+      setMessage("Report deleted successfully!");
+    } catch (error) {
+      console.error("Delete failed:", error);
+      setMessage(error.message || "Could not delete report.");
     }
   }
 
   function contactReporter(item) {
-    alert(`Reporter: ${item.reporter}\nContact: ${item.contact}`);
+    alert(
+      `Reporter: ${item.reporter}\nContact: ${item.contact}`
+    );
   }
 
+  // Search and filter reports
   const filteredItems = items.filter((item) => {
     const text = [
       item.name,
@@ -209,8 +352,14 @@ function App() {
     );
   });
 
-  const lostCount = items.filter((item) => item.status === "lost").length;
-  const foundCount = items.filter((item) => item.status === "found").length;
+  const lostCount = items.filter(
+    (item) => item.status === "lost"
+  ).length;
+
+  const foundCount = items.filter(
+    (item) => item.status === "found"
+  ).length;
+
   const returnedCount = items.filter(
     (item) => item.status === "returned"
   ).length;
@@ -224,7 +373,12 @@ function App() {
 
         <nav>
           <a href="#items">Browse Items</a>
-          <button className="nav-button" type="button" onClick={openReportForm}>
+
+          <button
+            className="nav-button"
+            type="button"
+            onClick={openReportForm}
+          >
             Report Item
           </button>
         </nav>
@@ -263,14 +417,17 @@ function App() {
             <strong>{items.length}</strong>
             <span>Total Reports</span>
           </div>
+
           <div>
             <strong>{lostCount}</strong>
             <span>Lost Items</span>
           </div>
+
           <div>
             <strong>{foundCount}</strong>
             <span>Found Items</span>
           </div>
+
           <div>
             <strong>{returnedCount}</strong>
             <span>Returned</span>
@@ -322,6 +479,7 @@ function App() {
               onChange={(event) => setCategoryFilter(event.target.value)}
             >
               <option value="all">All Categories</option>
+
               {categories.map((category) => (
                 <option key={category} value={category}>
                   {category}
@@ -331,7 +489,12 @@ function App() {
           </div>
 
           <div className="item-grid">
-            {filteredItems.length === 0 ? (
+            {loading ? (
+              <div className="empty-state">
+                <h3>Loading reports...</h3>
+                <p>Please wait while we fetch the reports.</p>
+              </div>
+            ) : filteredItems.length === 0 ? (
               <div className="empty-state">
                 <h3>No items found</h3>
                 <p>Try another search or report a new item.</p>
@@ -353,9 +516,17 @@ function App() {
 
                   <h3>{item.name}</h3>
 
-                  <div className="item-meta">📁 {item.category}</div>
-                  <div className="item-meta">📍 {item.location}</div>
-                  <div className="item-meta">📅 {item.date}</div>
+                  <div className="item-meta">
+                    📁 {item.category}
+                  </div>
+
+                  <div className="item-meta">
+                    📍 {item.location}
+                  </div>
+
+                  <div className="item-meta">
+                    📅 {item.date}
+                  </div>
 
                   <p>{item.description}</p>
 
@@ -410,14 +581,19 @@ function App() {
           >
             <div className="report-intro">
               <span className="eyebrow">HELP YOUR COMMUNITY</span>
+
               <h2>Report an item</h2>
-              <p>Fill in the details to report a lost or found item.</p>
+
+              <p>
+                Fill in the details to report a lost or found item.
+              </p>
             </div>
 
             <form onSubmit={submitReport}>
               <div className="form-row">
                 <label>
                   Report Type *
+
                   <select
                     name="status"
                     value={form.status}
@@ -431,6 +607,7 @@ function App() {
 
                 <label>
                   Item Name *
+
                   <input
                     name="name"
                     value={form.name}
@@ -444,6 +621,7 @@ function App() {
               <div className="form-row">
                 <label>
                   Category *
+
                   <select
                     name="category"
                     value={form.category}
@@ -451,6 +629,7 @@ function App() {
                     required
                   >
                     <option value="">Select category</option>
+
                     {categories.map((category) => (
                       <option key={category} value={category}>
                         {category}
@@ -461,6 +640,7 @@ function App() {
 
                 <label>
                   Location *
+
                   <input
                     name="location"
                     value={form.location}
@@ -474,6 +654,7 @@ function App() {
               <div className="form-row">
                 <label>
                   Date *
+
                   <input
                     name="date"
                     type="date"
@@ -485,6 +666,7 @@ function App() {
 
                 <label>
                   Your Name *
+
                   <input
                     name="reporter"
                     value={form.reporter}
@@ -496,6 +678,7 @@ function App() {
 
               <label>
                 Contact Information *
+
                 <input
                   name="contact"
                   value={form.contact}
@@ -507,6 +690,7 @@ function App() {
 
               <label>
                 Description *
+
                 <textarea
                   name="description"
                   value={form.description}
@@ -519,7 +703,9 @@ function App() {
 
               <label>
                 Item Photo (optional)
+
                 <input
+                  key={fileInputKey}
                   type="file"
                   accept="image/*"
                   onChange={handleImageChange}
@@ -528,7 +714,11 @@ function App() {
 
               {form.image && (
                 <div className="image-preview">
-                  <img src={form.image} alt="Preview of the item" />
+                  <img
+                    src={form.image}
+                    alt="Preview of the item"
+                  />
+
                   <button
                     type="button"
                     className="remove-image"
@@ -540,14 +730,24 @@ function App() {
               )}
 
               <div className="form-actions">
-                <button className="button primary" type="submit">
-                  Submit Report
+                <button
+                  className="button primary"
+                  type="submit"
+                  disabled={submitting}
+                >
+                  {submitting ? "Submitting..." : "Submit Report"}
                 </button>
 
                 <button
                   className="button secondary"
                   type="button"
-                  onClick={() => setShowForm(false)}
+                  onClick={() => {
+                    setShowForm(false);
+                    setForm({ ...emptyForm, date: today });
+                    setImageFile(null);
+                    setFileInputKey((previous) => previous + 1);
+                    setMessage("");
+                  }}
                 >
                   Cancel
                 </button>
@@ -563,7 +763,10 @@ function App() {
         </a>
 
         <p>Helping campus communities find what matters.</p>
-        <small>College project · Lost and Found Management System</small>
+
+        <small>
+          College project · Lost and Found Management System
+        </small>
       </footer>
     </div>
   );
